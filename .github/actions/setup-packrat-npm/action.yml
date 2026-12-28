@@ -1,0 +1,57 @@
+name: Setup PackRat npm Registry
+description: Configure an isolated .npmrc userconfig routing a package scope (e.g. @quantgebra) to a private PackRat npm registry while masking private URLs and tokens in CI logs.
+
+inputs:
+  packrat-url:
+    description: Base HTTP(S) URL of the PackRat server (e.g. https://packrat.example.com).
+    required: false
+    default: ""
+  packrat-api-key:
+    description: PackRat API key (pr_...) with read or publish access.
+    required: false
+    default: ""
+  packrat-oci-registry:
+    description: Optional dedicated OCI registry host[:port] when separate from packrat-url.
+    required: false
+    default: ""
+  scope:
+    description: npm package scope routed to PackRat.
+    required: false
+    default: "@quantgebra"
+  repository:
+    description: PackRat npm repository mount name (/npm/<repository>).
+    required: false
+    default: "main"
+  required:
+    description: Fail when packrat-url or packrat-api-key is empty.
+    required: false
+    default: "false"
+
+outputs:
+  enabled:
+    description: "'true' when PackRat npm registry was configured, otherwise 'false'."
+    value: ${{ steps.configure.outputs.enabled }}
+  npmrc-path:
+    description: Path to the isolated 0600 .npmrc file (suitable for Docker BuildKit secret mounts).
+    value: ${{ steps.configure.outputs.npmrc_path }}
+  packrat-origin:
+    description: Normalized PackRat base origin without trailing slash.
+    value: ${{ steps.configure.outputs.packrat_origin }}
+  oci-registry:
+    description: Resolved PackRat OCI registry host[:port].
+    value: ${{ steps.configure.outputs.oci_registry }}
+
+runs:
+  using: composite
+  steps:
+    - name: Write isolated PackRat .npmrc userconfig
+      id: configure
+      shell: bash
+      env:
+        PACKRAT_URL: ${{ inputs.packrat-url }}
+        PACKRAT_API_KEY: ${{ inputs.packrat-api-key }}
+        PACKRAT_OCI_REGISTRY: ${{ inputs.packrat-oci-registry }}
+        PACKRAT_NPM_SCOPE: ${{ inputs.scope }}
+        PACKRAT_NPM_REPOSITORY: ${{ inputs.repository }}
+        PACKRAT_REQUIRED: ${{ inputs.required }}
+      run: node "${GITHUB_ACTION_PATH}/../../../scripts/setup-packrat-npm.mjs"

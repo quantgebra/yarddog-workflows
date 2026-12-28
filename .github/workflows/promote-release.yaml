@@ -1,0 +1,163 @@
+name: Promote Verified Release from PackRat to Public Registries
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Exact <major>.<minor>.<patch> version in PackRat to promote publicly (e.g. 0.1.14).
+        required: true
+        type: string
+      packages:
+        description: Optional space- or newline-separated npm packages to promote to npmjs.org via OIDC Trusted Publishing.
+        required: false
+        type: string
+        default: ""
+      scope:
+        description: Default npm scope prefix when package entries omit @scope/.
+        required: false
+        type: string
+        default: "@quantgebra"
+      packrat_npm_repository:
+        description: Source PackRat npm repository name (/npm/<name>).
+        required: false
+        type: string
+        default: "main"
+      dist_tag:
+        description: Public npm dist-tag to assign (default "latest").
+        required: false
+        type: string
+        default: "latest"
+      oci_source_repository:
+        description: Optional source OCI repository path in PackRat (e.g. yarddog/yarddog-server).
+        required: false
+        type: string
+        default: ""
+      ghcr_image:
+        description: Optional target public GHCR image (e.g. ghcr.io/quantgebra/yarddog-server).
+        required: false
+        type: string
+        default: ""
+      create_github_release:
+        description: Create Git tag v<version> and GitHub Release notes on the source commit.
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      PACKRAT_URL:
+        description: Base HTTP(S) URL of the PackRat server.
+        required: true
+      PACKRAT_OCI_REGISTRY:
+        description: Optional dedicated PackRat OCI registry host[:port] (defaults to PACKRAT_URL host).
+        required: false
+      PACKRAT_API_KEY:
+        description: PackRat API key (pr_... — a read-only ceiling key is sufficient).
+        required: true
+
+jobs:
+  promote:
+    name: Promote verified artifacts to public registries
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+    steps:
+      - name: Load yarddog-workflows scripts
+        uses: actions/checkout@v4
+        with:
+          repository: quantgebra/yarddog-workflows
+          ref: main
+
+      - name: Stage workflow scripts outside workspace
+        run: |
+          rm -rf "${RUNNER_TEMP}/yarddog-workflows"
+          mkdir -p "${RUNNER_TEMP}/yarddog-workflows"
+          cp -R scripts "${RUNNER_TEMP}/yarddog-workflows/scripts"
+
+      - name: Check out caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Upgrade npm for OIDC Trusted Publishing
+        if: inputs.packages != ''
+        run: npm install --global npm@latest
+
+      - name: Verify & promote npm tarballs from PackRat to npmjs.org
+        id: promote_npm
+        env:
+          PACKRAT_URL: ${{ secrets.PACKRAT_URL }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_NPM_SCOPE: ${{ inputs.scope }}
+          PACKRAT_NPM_REPOSITORY: ${{ inputs.packrat_npm_repository }}
+          PROMOTE_VERSION: ${{ inputs.version }}
+          PACKAGES: ${{ inputs.packages }}
+          DIST_TAG: ${{ inputs.dist_tag }}
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/promote-npm-from-packrat.mjs"
+
+      - name: Resolve PackRat OCI host for image promotion
+        id: oci_meta
+        if: inputs.oci_source_repository != '' && inputs.ghcr_image != ''
+        env:
+          PACKRAT_URL: ${{ secrets.PACKRAT_URL }}
+          PACKRAT_OCI_REGISTRY: ${{ secrets.PACKRAT_OCI_REGISTRY }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_REQUIRED: "true"
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/setup-packrat-npm.mjs"
+
+      - name: Install crane for byte-for-byte OCI manifest promotion
+        if: inputs.oci_source_repository != '' && inputs.ghcr_image != ''
+        uses: imjasonh/setup-crane@v0.4
+
+      - name: Copy exact OCI image from PackRat to GHCR
+        if: inputs.oci_source_repository != '' && inputs.ghcr_image != ''
+        env:
+          PACKRAT_OCI_HOST: ${{ steps.oci_meta.outputs.oci_registry }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+          OCI_SOURCE_REPO: ${{ inputs.oci_source_repository }}
+          GHCR_IMAGE: ${{ inputs.ghcr_image }}
+          PROMOTE_VERSION: ${{ steps.promote_npm.outputs.version }}
+          DIST_TAG: ${{ inputs.dist_tag }}
+        run: |
+          crane auth login "${PACKRAT_OCI_HOST}" -u packrat -p "${PACKRAT_API_KEY}"
+          crane auth login ghcr.io -u "${GHCR_ACTOR}" -p "${GHCR_TOKEN}"
+          src_ref="${PACKRAT_OCI_HOST}/${OCI_SOURCE_REPO}:${PROMOTE_VERSION}"
+          crane copy "${src_ref}" "${GHCR_IMAGE}:${PROMOTE_VERSION}"
+          if [[ "${DIST_TAG}" == "latest" ]]; then
+            crane copy "${src_ref}" "${GHCR_IMAGE}:latest"
+          fi
+
+      - name: Create Git tag & GitHub Release
+        if: inputs.create_github_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PROMOTE_VERSION: ${{ steps.promote_npm.outputs.version }}
+          SOURCE_COMMIT: ${{ steps.promote_npm.outputs.source_commit }}
+          DIST_TAG: ${{ inputs.dist_tag }}
+        run: |
+          tag_name="v${PROMOTE_VERSION}"
+          target_commit="${SOURCE_COMMIT:-${GITHUB_SHA}}"
+          if ! git rev-parse --verify --quiet "refs/tags/${tag_name}" >/dev/null; then
+            git tag "${tag_name}" "${target_commit}"
+            git push origin "refs/tags/${tag_name}"
+          fi
+          if ! gh release view "${tag_name}" >/dev/null 2>&1; then
+            prerelease_flag=()
+            if [[ "${DIST_TAG}" != "latest" ]]; then
+              prerelease_flag=(--prerelease)
+            fi
+            gh release create "${tag_name}" \
+              --target "${target_commit}" \
+              --title "${tag_name}" \
+              --generate-notes \
+              "${prerelease_flag[@]}"
+          fi

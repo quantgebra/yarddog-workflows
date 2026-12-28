@@ -1,0 +1,30 @@
+name: Verify Workflows & Scripts
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Syntax-check Node helper scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Syntax-check helper scripts
+        run: |
+          for script_file in scripts/*.mjs; do
+            node --check "${script_file}"
+          done

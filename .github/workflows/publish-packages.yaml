@@ -1,0 +1,114 @@
+name: Publish npm Packages to PackRat
+
+on:
+  workflow_call:
+    inputs:
+      packages:
+        description: Space- or newline-separated workspace package directories in topological build/publish order.
+        required: true
+        type: string
+      version_manifest:
+        description: Optional path to the package.json carrying the <major>.<minor>.0 series anchor (defaults to <first-package>/package.json).
+        required: false
+        type: string
+        default: ""
+      build_info_path:
+        description: Optional workspace-relative path where { version, commit, builtAt } JSON should be written before building/packing.
+        required: false
+        type: string
+        default: ""
+      scope:
+        description: Scoped npm prefix routed to PackRat for installing first-party dependencies.
+        required: false
+        type: string
+        default: "@quantgebra"
+      packrat_npm_repository:
+        description: Target PackRat npm repository name (/npm/<name>).
+        required: false
+        type: string
+        default: "main"
+      node_version:
+        description: Node.js version to run.
+        required: false
+        type: string
+        default: "24"
+    secrets:
+      PACKRAT_URL:
+        description: Base HTTP(S) URL of the PackRat server.
+        required: true
+      PACKRAT_API_KEY:
+        description: PackRat upload/service-account API key (pr_...) with publish permission on /npm/<repository>.
+        required: true
+    outputs:
+      version:
+        description: Monotonic <major>.<minor>.<patch> version stamped and published into PackRat.
+        value: ${{ jobs.publish.outputs.version }}
+      commit:
+        description: Full Git commit SHA built.
+        value: ${{ jobs.publish.outputs.commit }}
+      built_at:
+        description: ISO-8601 UTC build timestamp.
+        value: ${{ jobs.publish.outputs.built_at }}
+
+jobs:
+  publish:
+    name: Stamp & publish packages to PackRat
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.publish_packrat.outputs.version }}
+      commit: ${{ steps.publish_packrat.outputs.commit }}
+      built_at: ${{ steps.publish_packrat.outputs.built_at }}
+    steps:
+      - name: Load yarddog-workflows scripts
+        uses: actions/checkout@v4
+        with:
+          repository: quantgebra/yarddog-workflows
+          ref: main
+
+      - name: Stage workflow scripts outside workspace
+        run: |
+          rm -rf "${RUNNER_TEMP}/yarddog-workflows"
+          mkdir -p "${RUNNER_TEMP}/yarddog-workflows"
+          cp -R scripts "${RUNNER_TEMP}/yarddog-workflows/scripts"
+
+      - name: Check out caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+
+      - name: Enable Corepack and pnpm
+        run: corepack enable
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: "pnpm"
+
+      - name: Configure PackRat npm registry for dependency resolution
+        env:
+          PACKRAT_URL: ${{ secrets.PACKRAT_URL }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_NPM_SCOPE: ${{ inputs.scope }}
+          PACKRAT_NPM_REPOSITORY: ${{ inputs.packrat_npm_repository }}
+          PACKRAT_REQUIRED: "true"
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/setup-packrat-npm.mjs"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Stamp version, build, and commit transaction to PackRat
+        id: publish_packrat
+        env:
+          PACKRAT_URL: ${{ secrets.PACKRAT_URL }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_NPM_SCOPE: ${{ inputs.scope }}
+          PACKRAT_NPM_REPOSITORY: ${{ inputs.packrat_npm_repository }}
+          PACKAGES: ${{ inputs.packages }}
+          VERSION_MANIFEST: ${{ inputs.version_manifest }}
+          BUILD_INFO_PATH: ${{ inputs.build_info_path }}
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/packrat-publish-npm.mjs"
