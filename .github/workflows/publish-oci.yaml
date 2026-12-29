@@ -41,6 +41,21 @@ on:
         required: false
         type: string
         default: "main"
+      packrat_url:
+        description: Base HTTP(S) URL of the PackRat server when stored as a GitHub Actions variable (vars.PACKRAT_URL).
+        required: false
+        type: string
+        default: ""
+      packrat_oci_registry:
+        description: Optional dedicated PackRat OCI registry host[:port] when stored as a variable (vars.PACKRAT_OCI_REGISTRY).
+        required: false
+        type: string
+        default: ""
+      yarddog_url:
+        description: Optional base HTTP(S) URL of the YardDog server when stored as a variable (vars.YARDDOG_URL).
+        required: false
+        type: string
+        default: ""
       yarddog_project:
         description: Optional YardDog project name or UUID to register the digest-pinned release against.
         required: false
@@ -58,8 +73,8 @@ on:
         default: ""
     secrets:
       PACKRAT_URL:
-        description: Base HTTP(S) URL of the PackRat server.
-        required: true
+        description: Optional base HTTP(S) URL of the PackRat server when stored as a secret.
+        required: false
       PACKRAT_OCI_REGISTRY:
         description: Optional dedicated PackRat OCI registry host[:port] (defaults to PACKRAT_URL host).
         required: false
@@ -117,8 +132,8 @@ jobs:
       - name: Prepare PackRat BuildKit .npmrc & resolve OCI registry host
         id: packrat
         env:
-          PACKRAT_URL: ${{ secrets.PACKRAT_URL }}
-          PACKRAT_OCI_REGISTRY: ${{ secrets.PACKRAT_OCI_REGISTRY }}
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
+          PACKRAT_OCI_REGISTRY: ${{ inputs.packrat_oci_registry || secrets.PACKRAT_OCI_REGISTRY }}
           PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
           PACKRAT_NPM_SCOPE: ${{ inputs.scope }}
           PACKRAT_NPM_REPOSITORY: ${{ inputs.packrat_npm_repository }}
@@ -166,13 +181,13 @@ jobs:
 
       - name: Record PackRat OCI provenance & register YardDog release
         env:
-          PACKRAT_URL: ${{ secrets.PACKRAT_URL }}
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
           PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
           PACKRAT_OCI_REPOSITORY_NAME: ${{ inputs.packrat_oci_repository_name }}
           OCI_REPOSITORY: ${{ inputs.oci_repository }}
           RELEASE_VERSION: ${{ inputs.version }}
           IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
-          YARDDOG_URL: ${{ secrets.YARDDOG_URL }}
+          YARDDOG_URL: ${{ inputs.yarddog_url || secrets.YARDDOG_URL }}
           YARDDOG_API_KEY: ${{ secrets.YARDDOG_API_KEY }}
           YARDDOG_PROJECT: ${{ inputs.yarddog_project }}
           YARDDOG_PACKAGE_ALIAS: ${{ inputs.yarddog_package_alias }}

@@ -27,6 +27,11 @@ on:
         required: false
         type: string
         default: "main"
+      packrat_url:
+        description: Base HTTP(S) URL of the PackRat server when stored as a GitHub Actions variable (vars.PACKRAT_URL).
+        required: false
+        type: string
+        default: ""
       node_version:
         description: Node.js version to run.
         required: false
@@ -34,8 +39,8 @@ on:
         default: "24"
     secrets:
       PACKRAT_URL:
-        description: Base HTTP(S) URL of the PackRat server.
-        required: true
+        description: Optional base HTTP(S) URL of the PackRat server when stored as a secret instead of packrat_url input.
+        required: false
       PACKRAT_API_KEY:
         description: PackRat upload/service-account API key (pr_...) with publish permission on /npm/<repository>.
         required: true
@@ -91,7 +96,7 @@ jobs:
 
       - name: Configure PackRat npm registry for dependency resolution
         env:
-          PACKRAT_URL: ${{ secrets.PACKRAT_URL }}
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
           PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
           PACKRAT_NPM_SCOPE: ${{ inputs.scope }}
           PACKRAT_NPM_REPOSITORY: ${{ inputs.packrat_npm_repository }}
@@ -104,7 +109,7 @@ jobs:
       - name: Stamp version, build, and commit transaction to PackRat
         id: publish_packrat
         env:
-          PACKRAT_URL: ${{ secrets.PACKRAT_URL }}
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
           PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
           PACKRAT_NPM_SCOPE: ${{ inputs.scope }}
           PACKRAT_NPM_REPOSITORY: ${{ inputs.packrat_npm_repository }}

@@ -37,6 +37,16 @@ on:
         required: false
         type: string
         default: ""
+      packrat_url:
+        description: Base HTTP(S) URL of the PackRat server when stored as a GitHub Actions variable (vars.PACKRAT_URL).
+        required: false
+        type: string
+        default: ""
+      packrat_oci_registry:
+        description: Optional dedicated PackRat OCI registry host[:port] when stored as a variable (vars.PACKRAT_OCI_REGISTRY).
+        required: false
+        type: string
+        default: ""
       create_github_release:
         description: Create Git tag v<version> and GitHub Release notes on the source commit.
         required: false
@@ -44,8 +54,8 @@ on:
         default: true
     secrets:
       PACKRAT_URL:
-        description: Base HTTP(S) URL of the PackRat server.
-        required: true
+        description: Optional base HTTP(S) URL of the PackRat server when stored as a secret.
+        required: false
       PACKRAT_OCI_REGISTRY:
         description: Optional dedicated PackRat OCI registry host[:port] (defaults to PACKRAT_URL host).
         required: false
@@ -93,7 +103,7 @@ jobs:
       - name: Verify & promote npm tarballs from PackRat to npmjs.org
         id: promote_npm
         env:
-          PACKRAT_URL: ${{ secrets.PACKRAT_URL }}
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
           PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
           PACKRAT_NPM_SCOPE: ${{ inputs.scope }}
           PACKRAT_NPM_REPOSITORY: ${{ inputs.packrat_npm_repository }}
@@ -106,8 +116,8 @@ jobs:
         id: oci_meta
         if: inputs.oci_source_repository != '' && inputs.ghcr_image != ''
         env:
-          PACKRAT_URL: ${{ secrets.PACKRAT_URL }}
-          PACKRAT_OCI_REGISTRY: ${{ secrets.PACKRAT_OCI_REGISTRY }}
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
+          PACKRAT_OCI_REGISTRY: ${{ inputs.packrat_oci_registry || secrets.PACKRAT_OCI_REGISTRY }}
           PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
           PACKRAT_REQUIRED: "true"
         run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/setup-packrat-npm.mjs"
