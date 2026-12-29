@@ -124,6 +124,8 @@ async function main() {
                 [
                     "publish",
                     item.tarballPath,
+                    "--tag",
+                    "dev",
                     "--registry",
                     `${stagedRegistryUrl}/`,
                 ],
