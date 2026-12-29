@@ -174,7 +174,7 @@ jobs:
             BUILD_VERSION=${{ inputs.version }}
             BUILD_COMMIT=${{ steps.packrat.outputs.commit }}
             BUILD_TIME=${{ steps.packrat.outputs.built_at }}
-          secrets: |
+          secret-files: |
             npmrc=${{ steps.packrat.outputs.npmrc_path }}
           cache-from: type=gha,scope=${{ inputs.oci_repository }}
           cache-to: type=gha,mode=max,scope=${{ inputs.oci_repository }}
