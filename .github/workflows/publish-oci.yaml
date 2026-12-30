@@ -155,7 +155,14 @@ jobs:
           username: packrat
           password: ${{ secrets.PACKRAT_API_KEY }}
 
-      - name: Build and push OCI image to PackRat
+      - name: Start PackRat OCI staging transaction
+        id: start_txn
+        env:
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/packrat-start-oci.mjs"
+
+      - name: Build and stage OCI image into PackRat transaction
         id: push
         uses: docker/build-push-action@v6
         with:
@@ -164,8 +171,8 @@ jobs:
           platforms: ${{ inputs.platforms }}
           push: true
           tags: |
-            ${{ steps.packrat.outputs.oci_registry }}/${{ inputs.oci_repository }}:${{ inputs.version }}
-            ${{ steps.packrat.outputs.oci_registry }}/${{ inputs.oci_repository }}:main
+            ${{ steps.packrat.outputs.oci_registry }}/transactions/${{ steps.start_txn.outputs.txn_id }}/${{ inputs.oci_repository }}:${{ inputs.version }}
+            ${{ steps.packrat.outputs.oci_registry }}/transactions/${{ steps.start_txn.outputs.txn_id }}/${{ inputs.oci_repository }}:main
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -179,10 +186,11 @@ jobs:
           cache-from: type=gha,scope=${{ inputs.oci_repository }}
           cache-to: type=gha,mode=max,scope=${{ inputs.oci_repository }}
 
-      - name: Record PackRat OCI provenance & register YardDog release
+      - name: Attach resolved dependencies, commit PackRat OCI transaction & register YardDog release
         env:
           PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
           PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_TRANSACTION_ID: ${{ steps.start_txn.outputs.txn_id }}
           PACKRAT_OCI_REPOSITORY_NAME: ${{ inputs.packrat_oci_repository_name }}
           OCI_REPOSITORY: ${{ inputs.oci_repository }}
           RELEASE_VERSION: ${{ inputs.version }}
@@ -193,3 +201,11 @@ jobs:
           YARDDOG_PACKAGE_ALIAS: ${{ inputs.yarddog_package_alias }}
           YARDDOG_DEPLOY_TO: ${{ inputs.yarddog_deploy_to }}
         run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/packrat-post-oci.mjs"
+
+      - name: Cancel PackRat OCI transaction on failure
+        if: ${{ failure() && steps.start_txn.outputs.txn_id != '' }}
+        env:
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_TRANSACTION_ID: ${{ steps.start_txn.outputs.txn_id }}
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/packrat-cancel-transaction.mjs"

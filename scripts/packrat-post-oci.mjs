@@ -1,16 +1,20 @@
 import {
+    commitPackratTransaction,
     githubProvenanceFromEnv,
     maskSecret,
     maskUrl,
     normalizeOrigin,
-    recordPackratProvenance,
+    updatePackratTransactionMetadata,
 } from "./packrat-common.mjs";
+import { extractWorkspaceOciDependencies } from "./packrat-lockfiles.mjs";
 
 // =====================================================================================================================
-// records OCI build provenance in PackRat and optionally registers (and deploys) the digest-pinned release in YardDog
+// attaches lockfile-resolved dependencies to the open PackRat OCI transaction, commits it atomically, and then
+// optionally registers (and deploys) the digest-pinned release in YardDog
 async function main() {
     const rawPackratUrl = (process.env.PACKRAT_URL ?? "").trim();
     const packratApiKey = (process.env.PACKRAT_API_KEY ?? "").trim();
+    const transactionId = (process.env.PACKRAT_TRANSACTION_ID ?? "").trim();
     const rawYarddogUrl = (process.env.YARDDOG_URL ?? "").trim();
     const yarddogApiKey = (process.env.YARDDOG_API_KEY ?? "").trim();
 
@@ -30,21 +34,34 @@ async function main() {
     const version = (process.env.RELEASE_VERSION ?? "").trim();
     const digest = (process.env.IMAGE_DIGEST ?? "").trim();
 
-    if (ociRepository === "" || version === "" || digest === "") {
-        throw new Error("OCI_REPOSITORY, RELEASE_VERSION, and IMAGE_DIGEST are required.");
+    if (transactionId === "" || ociRepository === "" || version === "" || digest === "") {
+        throw new Error("PACKRAT_TRANSACTION_ID, OCI_REPOSITORY, RELEASE_VERSION, and IMAGE_DIGEST are required.");
     }
 
     const provenance = githubProvenanceFromEnv();
-    await recordPackratProvenance({
-        packratOrigin,
-        apiKey: packratApiKey,
-        format: "oci",
-        repository: ociRepositoryName,
-        packageName: ociRepository,
-        version: digest,
-        provenance,
+    const resolvedDependencies = extractWorkspaceOciDependencies({
+        repoRoot: process.cwd(),
+        releaseVersion: version,
     });
-    console.log(`Recorded PackRat OCI provenance for ${ociRepository}@${version} (${digest}).`);
+
+    await updatePackratTransactionMetadata(packratOrigin, packratApiKey, transactionId, {
+        ...provenance,
+        dependencies: [
+            {
+                format: "oci",
+                repository: ociRepositoryName,
+                packageName: ociRepository,
+                version: digest,
+                dependencies: resolvedDependencies,
+            },
+        ],
+    });
+
+    await commitPackratTransaction(packratOrigin, packratApiKey, transactionId);
+    console.log(
+        `Committed PackRat OCI transaction ${transactionId} for ${ociRepository}@${version} (${digest}) `
+        + `with ${String(resolvedDependencies.length)} resolved runtime dependencies.`,
+    );
 
     const yarddogProject = (process.env.YARDDOG_PROJECT ?? "").trim();
     const yarddogAlias = (process.env.YARDDOG_PACKAGE_ALIAS ?? "app").trim() || "app";

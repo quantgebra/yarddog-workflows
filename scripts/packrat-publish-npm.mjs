@@ -4,19 +4,24 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
     appendGithubOutput,
+    cancelPackratTransaction,
+    commitPackratTransaction,
     githubProvenanceFromEnv,
     maskSecret,
     maskUrl,
     normalizeOrigin,
-    recordPackratProvenance,
+    startPackratTransaction,
+    updatePackratTransactionMetadata,
     writePackratNpmrc,
 } from "./packrat-common.mjs";
+import { extractNodePackageDependencies } from "./packrat-lockfiles.mjs";
 
 const REPO_ROOT = process.cwd();
 const SEMVER_SERIES_REGEXP = /^(\d+)\.(\d+)\.(\d+)/;
 
 // =====================================================================================================================
-// computes monotonic <major>.<minor>.<patch>, packs workspace tarballs, and commits them atomically to PackRat
+// computes monotonic <major>.<minor>.<patch>, packs workspace tarballs, attaches provenance + lockfile dependencies,
+// and commits them atomically in one PackRat transaction
 async function main() {
     if (process.env.GITHUB_ACTIONS !== "true") {
         throw new Error("Refusing to run outside GitHub Actions.");
@@ -86,6 +91,24 @@ async function main() {
         stdio: "inherit",
     });
 
+    const stampedVersionByDir = new Map(
+        packageEntries.map((entry) => [
+            entry.packageDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") || ".",
+            version,
+        ]),
+    );
+    const dependencyBundles = packageEntries.map((entry) => ({
+        format: "npm",
+        repository: npmRepository,
+        packageName: entry.packageName,
+        version,
+        dependencies: extractNodePackageDependencies({
+            repoRoot: REPO_ROOT,
+            packageDir: entry.packageDir,
+            stampedVersionByDir,
+        }),
+    }));
+
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "packrat-npm-publish-"));
     let transactionId = null;
     let isCommitted = false;
@@ -97,12 +120,8 @@ async function main() {
         }));
 
         const provenance = githubProvenanceFromEnv();
-        const transaction = await startPackratTransaction(packratOrigin, apiKey);
+        const transaction = await startPackratTransaction(packratOrigin, apiKey, provenance);
         transactionId = transaction.id;
-
-        if (Object.keys(provenance).length > 0) {
-            await updateTransactionMetadata(packratOrigin, apiKey, transactionId, provenance);
-        }
 
         const stagedRegistryUrl = `${transaction.uploadUrl.replace(/\/+$/, "")}/npm/${encodeURIComponent(npmRepository)}`;
         const publishNpmrcPath = writePackratNpmrc({
@@ -137,21 +156,17 @@ async function main() {
             );
         }
 
+        await updatePackratTransactionMetadata(packratOrigin, apiKey, transactionId, {
+            ...provenance,
+            dependencies: dependencyBundles,
+        });
+
         await commitPackratTransaction(packratOrigin, apiKey, transactionId);
         isCommitted = true;
-        console.log(`Committed PackRat transaction ${transactionId} (${String(packedTarballs.length)} package(s) @ ${version}).`);
-
-        for (const item of packedTarballs) {
-            await recordPackratProvenance({
-                packratOrigin,
-                apiKey,
-                format: "npm",
-                repository: npmRepository,
-                packageName: item.packageName,
-                version,
-                provenance,
-            });
-        }
+        console.log(
+            `Committed PackRat transaction ${transactionId} `
+            + `(${String(packedTarballs.length)} package(s) @ ${version} with sealed provenance & resolved dependencies).`,
+        );
     }
     finally {
         if (transactionId !== null && !isCommitted) {
@@ -345,78 +360,6 @@ function packWorkspacePackage(tempDir, packageDir, packageName) {
     }
 
     return path.join(packDestination, tgzFiles[0]);
-}
-
-// =====================================================================================================================
-// opens a new PackRat staging transaction
-async function startPackratTransaction(packratOrigin, apiKey) {
-    const response = await fetch(`${packratOrigin}/transactions`, {
-        method: "POST",
-        headers: {
-            "Authorization": `Bearer ${apiKey}`,
-            "Accept": "application/json",
-        },
-    });
-
-    if (!response.ok) {
-        const detail = await response.text();
-        throw new Error(`Failed to open PackRat transaction (HTTP ${String(response.status)}): ${detail}`);
-    }
-
-    return await response.json();
-}
-
-// =====================================================================================================================
-// attaches GitHub build provenance to an open PackRat transaction
-async function updateTransactionMetadata(packratOrigin, apiKey, transactionId, provenance) {
-    const response = await fetch(`${packratOrigin}/transactions/${encodeURIComponent(transactionId)}/metadata`, {
-        method: "PATCH",
-        headers: {
-            "Authorization": `Bearer ${apiKey}`,
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        body: JSON.stringify(provenance),
-    });
-
-    if (!response.ok) {
-        const detail = await response.text();
-        throw new Error(`Failed to set PackRat transaction metadata (HTTP ${String(response.status)}): ${detail}`);
-    }
-}
-
-// =====================================================================================================================
-// commits all staged npm tarballs in the PackRat transaction atomically
-async function commitPackratTransaction(packratOrigin, apiKey, transactionId) {
-    const response = await fetch(`${packratOrigin}/transactions/${encodeURIComponent(transactionId)}/commit`, {
-        method: "POST",
-        headers: {
-            "Authorization": `Bearer ${apiKey}`,
-            "Accept": "application/json",
-        },
-    });
-
-    if (!response.ok) {
-        const detail = await response.text();
-        throw new Error(`Failed to commit PackRat transaction ${transactionId} (HTTP ${String(response.status)}): ${detail}`);
-    }
-}
-
-// =====================================================================================================================
-// best-effort transaction cancellation on publish failure
-async function cancelPackratTransaction(packratOrigin, apiKey, transactionId) {
-    try {
-        await fetch(`${packratOrigin}/transactions/${encodeURIComponent(transactionId)}/cancel`, {
-            method: "POST",
-            headers: {
-                "Authorization": `Bearer ${apiKey}`,
-                "Accept": "application/json",
-            },
-        });
-    }
-    catch {
-        // Ignore secondary cleanup error
-    }
 }
 
 // =====================================================================================================================

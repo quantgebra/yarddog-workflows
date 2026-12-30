@@ -161,42 +161,96 @@ export function githubProvenanceFromEnv() {
 }
 
 // =====================================================================================================================
-// records write-once build provenance on a PackRat package version or OCI manifest (tolerating 409 already-set)
-export async function recordPackratProvenance({
-    packratOrigin,
-    apiKey,
-    format,
-    repository,
-    packageName,
-    version,
-    provenance,
-}) {
-    const hasFields = Object.keys(provenance).length > 0;
+// opens a new PackRat staging transaction, optionally carrying initial provenance and dependency bundles
+export async function startPackratTransaction(packratOrigin, apiKey, initialMetadata = {}) {
+    const hasInitialFields = initialMetadata !== null
+        && typeof initialMetadata === "object"
+        && Object.keys(initialMetadata).length > 0;
+    const headers = {
+        "Authorization": `Bearer ${apiKey}`,
+        "Accept": "application/json",
+    };
 
-    if (hasFields) {
-        const body = {
-            format,
-            ...(repository ? { repository } : {}),
-            packageName,
-            version,
-            ...provenance,
-        };
-        const response = await fetch(`${packratOrigin}/api/provenance`, {
-            method: "PUT",
+    if (hasInitialFields) {
+        headers["Content-Type"] = "application/json";
+    }
+
+    const response = await fetch(`${packratOrigin}/transactions`, {
+        method: "POST",
+        headers,
+        ...(hasInitialFields ? { body: JSON.stringify(initialMetadata) } : {}),
+    });
+
+    if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(`Failed to open PackRat transaction (HTTP ${String(response.status)}): ${detail}`);
+    }
+
+    return await response.json();
+}
+
+// =====================================================================================================================
+// attaches or updates provenance and/or resolved dependency bundles on an open PackRat transaction
+export async function updatePackratTransactionMetadata(packratOrigin, apiKey, transactionId, metadata) {
+    const response = await fetch(`${packratOrigin}/transactions/${encodeURIComponent(transactionId)}/metadata`, {
+        method: "PATCH",
+        headers: {
+            "Authorization": `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        body: JSON.stringify(metadata),
+    });
+
+    if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(
+            `Failed to update PackRat transaction ${transactionId} metadata (HTTP ${String(response.status)}): ${detail}`,
+        );
+    }
+
+    return await response.json();
+}
+
+// =====================================================================================================================
+// commits all staged artifacts, OCI manifests, provenance, and resolved dependencies atomically
+export async function commitPackratTransaction(packratOrigin, apiKey, transactionId) {
+    const response = await fetch(`${packratOrigin}/transactions/${encodeURIComponent(transactionId)}/commit`, {
+        method: "POST",
+        headers: {
+            "Authorization": `Bearer ${apiKey}`,
+            "Accept": "application/json",
+        },
+    });
+
+    if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(
+            `Failed to commit PackRat transaction ${transactionId} (HTTP ${String(response.status)}): ${detail}`,
+        );
+    }
+
+    return await response.json();
+}
+
+// =====================================================================================================================
+// best-effort transaction cancellation on build or publish failure
+export async function cancelPackratTransaction(packratOrigin, apiKey, transactionId) {
+    let isCancelled = false;
+
+    try {
+        const response = await fetch(`${packratOrigin}/transactions/${encodeURIComponent(transactionId)}/cancel`, {
+            method: "POST",
             headers: {
                 "Authorization": `Bearer ${apiKey}`,
-                "Content-Type": "application/json",
                 "Accept": "application/json",
             },
-            body: JSON.stringify(body),
         });
-
-        if (!response.ok && response.status !== 409) {
-            const detail = await response.text();
-            throw new Error(
-                `Failed to record PackRat ${format} provenance for ${packageName}@${version} `
-                + `(HTTP ${String(response.status)}): ${detail}`,
-            );
-        }
+        isCancelled = response.ok;
     }
+    catch {
+        // Ignore secondary cleanup error
+    }
+
+    return isCancelled;
 }
