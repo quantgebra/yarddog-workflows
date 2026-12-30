@@ -1,5 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+    normalizePypiPackageName,
+    parsePyprojectMetadata,
+} from "./packrat-pyproject.mjs";
 
 const IGNORED_DIRECTORY_NAMES = new Set([
     ".git",
@@ -48,7 +52,111 @@ export function extractNodePackageDependencies({
 }
 
 // =====================================================================================================================
-// extracts all runtime dependencies across lockfiles present in repoRoot (pnpm-lock.yaml, package-lock.json, uv.lock, packages.lock.json)
+// extracts resolved runtime dependencies for one Python package directory from pyproject.toml + poetry.lock / uv.lock
+export function extractPythonPackageDependencies({
+    repoRoot,
+    packageDir = ".",
+    stampedVersionByName = new Map(),
+}) {
+    const absPackageDir = path.join(repoRoot, packageDir);
+    const pyprojectPath = path.join(absPackageDir, "pyproject.toml");
+    let result = [];
+
+    if (fs.existsSync(pyprojectPath)) {
+        const meta = parsePyprojectMetadata(fs.readFileSync(pyprojectPath, "utf8"));
+        const lockGraph = loadWorkspacePythonLockGraph(repoRoot, absPackageDir);
+        const collected = [];
+        const queue = [];
+        const visited = new Set([meta.normalizedName]);
+
+        for (const rawDirectName of meta.directRuntimeDepNames) {
+            const normDirect = normalizePypiPackageName(rawDirectName);
+            const siblingVersion = stampedVersionByName.get(normDirect);
+
+            if (siblingVersion !== undefined) {
+                collected.push({
+                    ecosystem: "pypi",
+                    name: rawDirectName,
+                    version: siblingVersion,
+                    isDirect: true,
+                });
+                const siblingDir = findSiblingPackageDirByName(repoRoot, normDirect);
+
+                if (siblingDir !== null) {
+                    const siblingMeta = parsePyprojectMetadata(
+                        fs.readFileSync(path.join(siblingDir, "pyproject.toml"), "utf8"),
+                    );
+
+                    for (const transitiveName of siblingMeta.directRuntimeDepNames) {
+                        queue.push({ rawName: transitiveName, isDirect: false });
+                    }
+                }
+            }
+            else {
+                queue.push({ rawName: rawDirectName, isDirect: true });
+            }
+        }
+
+        while (queue.length > 0) {
+            const current = queue.shift();
+            const normKey = normalizePypiPackageName(current.rawName);
+            const siblingVersion = stampedVersionByName.get(normKey);
+
+            if (siblingVersion !== undefined) {
+                if (!visited.has(normKey)) {
+                    visited.add(normKey);
+                    collected.push({
+                        ecosystem: "pypi",
+                        name: current.rawName,
+                        version: siblingVersion,
+                        isDirect: current.isDirect,
+                    });
+                    const siblingDir = findSiblingPackageDirByName(repoRoot, normKey);
+
+                    if (siblingDir !== null) {
+                        const siblingMeta = parsePyprojectMetadata(
+                            fs.readFileSync(path.join(siblingDir, "pyproject.toml"), "utf8"),
+                        );
+
+                        for (const childName of siblingMeta.directRuntimeDepNames) {
+                            queue.push({ rawName: childName, isDirect: false });
+                        }
+                    }
+                }
+                continue;
+            }
+
+            const locked = lockGraph.get(normKey);
+
+            if (!locked || locked.isRootEditableOrVirtual || locked.version === "") {
+                continue;
+            }
+
+            collected.push({
+                ecosystem: "pypi",
+                name: locked.name,
+                version: locked.version,
+                isDirect: current.isDirect,
+                ...(locked.integrity !== "" ? { integrity: locked.integrity } : {}),
+            });
+
+            if (!visited.has(normKey)) {
+                visited.add(normKey);
+
+                for (const childName of locked.runtimeDepNames) {
+                    queue.push({ rawName: childName, isDirect: false });
+                }
+            }
+        }
+
+        result = deduplicateAndSortDependencies(collected);
+    }
+
+    return result;
+}
+
+// =====================================================================================================================
+// extracts all runtime dependencies across lockfiles present in repoRoot (pnpm-lock.yaml, package-lock.json, uv.lock, poetry.lock, packages.lock.json)
 export function extractWorkspaceOciDependencies({
     repoRoot,
     releaseVersion = "",
@@ -91,6 +199,13 @@ export function extractWorkspaceOciDependencies({
         collected.push(...parseUvLockDependencies(uvText));
     }
 
+    const poetryLockPaths = findPoetryLockFiles(repoRoot);
+
+    for (const poetryLockPath of poetryLockPaths) {
+        const poetryText = fs.readFileSync(poetryLockPath, "utf8");
+        collected.push(...parsePoetryLockDependencies(poetryText));
+    }
+
     const nugetLockPaths = findNugetLockFiles(repoRoot);
 
     for (const nugetLockPath of nugetLockPaths) {
@@ -99,6 +214,319 @@ export function extractWorkspaceOciDependencies({
     }
 
     return deduplicateAndSortDependencies(collected);
+}
+
+// =====================================================================================================================
+// parses poetry.lock TOML content and extracts runtime (main group) Python package dependencies and SHA-256 hashes
+export function parsePoetryLockDependencies(poetryLockText) {
+    const parsedMap = parsePoetryLockGraph(poetryLockText);
+    const collected = [];
+
+    for (const pkg of parsedMap.values()) {
+        if (!pkg.isDevOnly && !pkg.isRootEditableOrVirtual && pkg.version !== "") {
+            collected.push({
+                ecosystem: "pypi",
+                name: pkg.name,
+                version: pkg.version,
+                isDirect: true,
+                ...(pkg.integrity !== "" ? { integrity: pkg.integrity } : {}),
+            });
+        }
+    }
+
+    return deduplicateAndSortDependencies(collected);
+}
+
+// =====================================================================================================================
+// parses poetry.lock into a normalizedName -> package record map for transitive runtime graph traversal
+function parsePoetryLockGraph(poetryLockText) {
+    const blocks = poetryLockText.split(/^\[\[package\]\]\s*$/m).slice(1);
+    const packagesByName = new Map();
+
+    for (const block of blocks) {
+        const lines = block.split(/\r?\n/);
+        let pkgName = "";
+        let pkgVersion = "";
+        let category = "";
+        let groupsRaw = "";
+        let isRootEditableOrVirtual = false;
+        let integrity = "";
+        let activeSubTable = "";
+        const runtimeDepNames = [];
+
+        for (const rawLine of lines) {
+            const trimmed = rawLine.trim();
+
+            if (trimmed === "" || trimmed.startsWith("#")) {
+                continue;
+            }
+
+            if (trimmed.startsWith("[")) {
+                activeSubTable = trimmed;
+                continue;
+            }
+
+            if (activeSubTable === "[package.dependencies]") {
+                const eqIdx = trimmed.indexOf("=");
+
+                if (eqIdx > 0) {
+                    let depKey = trimmed.slice(0, eqIdx).trim();
+
+                    if ((depKey.startsWith('"') && depKey.endsWith('"')) || (depKey.startsWith("'") && depKey.endsWith("'"))) {
+                        depKey = depKey.slice(1, -1);
+                    }
+                    const rhs = trimmed.slice(eqIdx + 1).trim();
+
+                    if (depKey !== "" && !/\boptional\s*=\s*true\b/.test(rhs)) {
+                        runtimeDepNames.push(depKey);
+                    }
+                }
+                continue;
+            }
+
+            if (activeSubTable === "[package.source]") {
+                if ((trimmed.startsWith("type =") && /"directory"/.test(trimmed)) || /^develop\s*=\s*true\b/.test(trimmed)) {
+                    isRootEditableOrVirtual = true;
+                }
+                continue;
+            }
+
+            if (activeSubTable !== "") {
+                continue;
+            }
+
+            const nameMatch = /^name\s*=\s*"([^"]+)"/.exec(trimmed);
+
+            if (nameMatch !== null) {
+                pkgName = nameMatch[1];
+                continue;
+            }
+
+            const versionMatch = /^version\s*=\s*"([^"]+)"/.exec(trimmed);
+
+            if (versionMatch !== null) {
+                pkgVersion = versionMatch[1];
+                continue;
+            }
+
+            const categoryMatch = /^category\s*=\s*"([^"]+)"/.exec(trimmed);
+
+            if (categoryMatch !== null) {
+                category = categoryMatch[1];
+                continue;
+            }
+
+            if (trimmed.startsWith("groups =")) {
+                groupsRaw = trimmed;
+                continue;
+            }
+
+            if (/^develop\s*=\s*true\b/.test(trimmed)) {
+                isRootEditableOrVirtual = true;
+                continue;
+            }
+
+            if (integrity === "") {
+                const hashMatch = /\bhash\s*=\s*"(sha256:[0-9a-fA-F]+)"/.exec(trimmed);
+
+                if (hashMatch !== null) {
+                    integrity = hashMatch[1];
+                }
+            }
+        }
+
+        const isDevCategory = category !== "" && category !== "main";
+        const isDevGroups = groupsRaw !== "" && !/"main"/.test(groupsRaw);
+        const isDevOnly = isDevCategory || isDevGroups;
+
+        if (pkgName !== "" && !isDevOnly) {
+            packagesByName.set(normalizePypiKey(pkgName), {
+                name: pkgName,
+                version: pkgVersion,
+                isDevOnly,
+                isRootEditableOrVirtual,
+                integrity,
+                runtimeDepNames,
+            });
+        }
+    }
+
+    return packagesByName;
+}
+
+// =====================================================================================================================
+// parses uv.lock into a normalizedName -> package record map for transitive runtime graph traversal
+function parseUvLockGraph(uvLockText) {
+    const blocks = uvLockText.split(/^\[\[package\]\]\s*$/m).slice(1);
+    const packagesByName = new Map();
+
+    for (const block of blocks) {
+        const lines = block.split(/\r?\n/);
+        let pkgName = "";
+        let pkgVersion = "";
+        let isRootEditableOrVirtual = false;
+        let integrity = "";
+        let activeSubTable = "";
+        let inDependenciesArray = false;
+        const runtimeDepNames = [];
+
+        for (const rawLine of lines) {
+            const trimmed = rawLine.trim();
+
+            if (trimmed === "" || trimmed.startsWith("#")) {
+                continue;
+            }
+
+            if (trimmed.startsWith("[")) {
+                activeSubTable = trimmed;
+                inDependenciesArray = false;
+                continue;
+            }
+
+            if (activeSubTable !== "") {
+                continue;
+            }
+
+            if (inDependenciesArray) {
+                if (trimmed.startsWith("]")) {
+                    inDependenciesArray = false;
+                }
+                else {
+                    const depMatch = /name\s*=\s*"([^"]+)"/.exec(trimmed);
+
+                    if (depMatch !== null) {
+                        runtimeDepNames.push(depMatch[1]);
+                    }
+                }
+                continue;
+            }
+
+            const nameMatch = /^name\s*=\s*"([^"]+)"/.exec(trimmed);
+
+            if (nameMatch !== null) {
+                pkgName = nameMatch[1];
+                continue;
+            }
+
+            const versionMatch = /^version\s*=\s*"([^"]+)"/.exec(trimmed);
+
+            if (versionMatch !== null) {
+                pkgVersion = versionMatch[1];
+                continue;
+            }
+
+            if (trimmed.startsWith("source =") && /\b(?:editable|virtual)\s*=/.test(trimmed)) {
+                isRootEditableOrVirtual = true;
+                continue;
+            }
+
+            if (integrity === "") {
+                const hashMatch = /\bhash\s*=\s*"([^"]+)"/.exec(trimmed);
+
+                if (hashMatch !== null) {
+                    integrity = hashMatch[1];
+                }
+            }
+
+            if (trimmed.startsWith("dependencies = [")) {
+                if (trimmed.endsWith("]")) {
+                    for (const depMatch of trimmed.matchAll(/name\s*=\s*"([^"]+)"/g)) {
+                        runtimeDepNames.push(depMatch[1]);
+                    }
+                }
+                else {
+                    inDependenciesArray = true;
+                }
+            }
+        }
+
+        if (pkgName !== "") {
+            packagesByName.set(normalizePypiKey(pkgName), {
+                name: pkgName,
+                version: pkgVersion,
+                isRootEditableOrVirtual,
+                integrity,
+                runtimeDepNames,
+            });
+        }
+    }
+
+    return packagesByName;
+}
+
+// =====================================================================================================================
+// merges Python lockfile package graphs across packageDir and repoRoot (preferring package-local lockfiles first)
+function loadWorkspacePythonLockGraph(repoRoot, absPackageDir) {
+    const merged = new Map();
+    const candidateFiles = [
+        ...findPoetryLockFiles(repoRoot),
+        ...(fs.existsSync(path.join(repoRoot, "uv.lock")) ? [path.join(repoRoot, "uv.lock")] : []),
+        ...(fs.existsSync(path.join(absPackageDir, "uv.lock")) ? [path.join(absPackageDir, "uv.lock")] : []),
+        ...(fs.existsSync(path.join(absPackageDir, "poetry.lock")) ? [path.join(absPackageDir, "poetry.lock")] : []),
+    ];
+
+    for (const lockPath of candidateFiles) {
+        const text = fs.readFileSync(lockPath, "utf8");
+        const graph = lockPath.endsWith("uv.lock") ? parseUvLockGraph(text) : parsePoetryLockGraph(text);
+
+        for (const [key, record] of graph.entries()) {
+            merged.set(key, record);
+        }
+    }
+
+    return merged;
+}
+
+// =====================================================================================================================
+// locates a sibling package directory inside repoRoot whose pyproject.toml matches normalizedName
+function findSiblingPackageDirByName(repoRoot, normalizedName) {
+    const entries = fs.readdirSync(repoRoot, { withFileTypes: true });
+
+    for (const entry of entries) {
+        if (entry.isDirectory() && !IGNORED_DIRECTORY_NAMES.has(entry.name)) {
+            const candidatePyproject = path.join(repoRoot, entry.name, "pyproject.toml");
+
+            if (fs.existsSync(candidatePyproject)) {
+                try {
+                    const meta = parsePyprojectMetadata(fs.readFileSync(candidatePyproject, "utf8"));
+
+                    if (meta.normalizedName === normalizedName) {
+                        return path.join(repoRoot, entry.name);
+                    }
+                }
+                catch {
+                    // ignore non-package pyproject.toml files
+                }
+            }
+        }
+    }
+
+    return null;
+}
+
+// =====================================================================================================================
+// discovers poetry.lock files at repoRoot or immediate workspace child package directories
+function findPoetryLockFiles(repoRoot) {
+    const found = [];
+    const rootLock = path.join(repoRoot, "poetry.lock");
+
+    if (fs.existsSync(rootLock)) {
+        found.push(rootLock);
+    }
+
+    const entries = fs.readdirSync(repoRoot, { withFileTypes: true });
+
+    for (const entry of entries) {
+        if (entry.isDirectory() && !IGNORED_DIRECTORY_NAMES.has(entry.name)) {
+            const childLock = path.join(repoRoot, entry.name, "poetry.lock");
+
+            if (fs.existsSync(childLock)) {
+                found.push(childLock);
+            }
+        }
+    }
+
+    return found;
 }
 
 // =====================================================================================================================
@@ -419,6 +847,7 @@ export function parseUvLockDependencies(uvLockText) {
     return deduplicateAndSortDependencies(collected);
 }
 
+
 // =====================================================================================================================
 // parses a .NET NuGet packages.lock.json object into direct and transitive NuGet runtime dependencies
 export function parseNugetPackagesLockJson(lockJson) {
@@ -463,6 +892,7 @@ export function parseNugetPackagesLockJson(lockJson) {
 
     return deduplicateAndSortDependencies(collected);
 }
+
 
 // =====================================================================================================================
 // traverses runtime dependency edges starting from one or more pnpm workspace importers
@@ -573,6 +1003,7 @@ function resolvePnpmImporterClosure({
     return deduplicateAndSortDependencies(collected);
 }
 
+
 // =====================================================================================================================
 // parses npm package-lock.json v2/v3 runtime dependencies
 function extractNpmPackageLockDependencies({ repoRoot, packageDir }) {
@@ -621,6 +1052,7 @@ function extractNpmPackageLockDependencies({ repoRoot, packageDir }) {
 
     return deduplicateAndSortDependencies(collected);
 }
+
 
 // =====================================================================================================================
 // parses a single line inside an importers.<importer>.<section> block in pnpm-lock.yaml

@@ -27,6 +27,21 @@ on:
         required: false
         type: string
         default: "latest"
+      pypi_packages:
+        description: Optional space- or newline-separated Python distribution names to promote from PackRat to pypi.org via OIDC Trusted Publishing.
+        required: false
+        type: string
+        default: ""
+      packrat_pypi_repository:
+        description: Source PackRat PyPI repository name (/pypi/<name>).
+        required: false
+        type: string
+        default: "main"
+      python_version:
+        description: Python runtime version used to run Twine when promoting PyPI distributions.
+        required: false
+        type: string
+        default: "3.13"
       oci_source_repository:
         description: Optional source OCI repository path in PackRat (e.g. yarddog/yarddog-server).
         required: false
@@ -112,6 +127,27 @@ jobs:
           DIST_TAG: ${{ inputs.dist_tag }}
         run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/promote-npm-from-packrat.mjs"
 
+      - name: Set up Python for PyPI OIDC Trusted Publishing
+        if: inputs.pypi_packages != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install Twine for PyPI distribution upload
+        if: inputs.pypi_packages != ''
+        run: python -m pip install --upgrade pip twine
+
+      - name: Verify & promote Python distributions from PackRat to pypi.org
+        id: promote_pypi
+        if: inputs.pypi_packages != ''
+        env:
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_PYPI_REPOSITORY: ${{ inputs.packrat_pypi_repository }}
+          PROMOTE_VERSION: ${{ inputs.version }}
+          PYPI_PACKAGES: ${{ inputs.pypi_packages }}
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/promote-pypi-from-packrat.mjs"
+
       - name: Resolve PackRat OCI host for image promotion
         id: oci_meta
         if: inputs.oci_source_repository != '' && inputs.ghcr_image != ''
@@ -135,7 +171,7 @@ jobs:
           GHCR_ACTOR: ${{ github.actor }}
           OCI_SOURCE_REPO: ${{ inputs.oci_source_repository }}
           GHCR_IMAGE: ${{ inputs.ghcr_image }}
-          PROMOTE_VERSION: ${{ steps.promote_npm.outputs.version }}
+          PROMOTE_VERSION: ${{ steps.promote_npm.outputs.version || steps.promote_pypi.outputs.version }}
           DIST_TAG: ${{ inputs.dist_tag }}
         run: |
           crane auth login "${PACKRAT_OCI_HOST}" -u packrat -p "${PACKRAT_API_KEY}"
@@ -150,7 +186,7 @@ jobs:
         if: inputs.create_github_release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PROMOTE_VERSION: ${{ steps.promote_npm.outputs.version }}
+          PROMOTE_VERSION: ${{ steps.promote_npm.outputs.version || steps.promote_pypi.outputs.version }}
           SOURCE_COMMIT: ${{ steps.promote_npm.outputs.source_commit }}
           DIST_TAG: ${{ inputs.dist_tag }}
         run: |

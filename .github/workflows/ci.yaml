@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   verify:
-    name: Syntax-check Node helper scripts
+    name: Syntax-check & unit-test Node helper scripts
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -28,3 +28,6 @@ jobs:
           for script_file in scripts/*.mjs; do
             node --check "${script_file}"
           done
+
+      - name: Run unit tests
+        run: node --test tests/*.test.mjs

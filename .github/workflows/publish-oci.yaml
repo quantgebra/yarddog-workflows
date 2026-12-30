@@ -36,6 +36,11 @@ on:
         required: false
         type: string
         default: "main"
+      packrat_pypi_repository:
+        description: PackRat PyPI repository name (/pypi/<name>) for BuildKit secret id=pipconf.
+        required: false
+        type: string
+        default: "main"
       packrat_oci_repository_name:
         description: PackRat OCI repository mount name (default "main").
         required: false
@@ -145,6 +150,16 @@ jobs:
             echo "commit=${GITHUB_SHA}"
           } >> "${GITHUB_OUTPUT}"
 
+      - name: Prepare PackRat BuildKit pip.conf
+        id: packrat_pypi
+        env:
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
+          PACKRAT_OCI_REGISTRY: ${{ inputs.packrat_oci_registry || secrets.PACKRAT_OCI_REGISTRY }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_PYPI_REPOSITORY: ${{ inputs.packrat_pypi_repository }}
+          PACKRAT_REQUIRED: "true"
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/setup-packrat-pypi.mjs"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -183,6 +198,7 @@ jobs:
             BUILD_TIME=${{ steps.packrat.outputs.built_at }}
           secret-files: |
             npmrc=${{ steps.packrat.outputs.npmrc_path }}
+            pipconf=${{ steps.packrat_pypi.outputs.pip_conf_path }}
           cache-from: type=gha,scope=${{ inputs.oci_repository }}
           cache-to: type=gha,mode=max,scope=${{ inputs.oci_repository }}
 

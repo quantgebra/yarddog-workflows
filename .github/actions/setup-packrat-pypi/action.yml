@@ -1,0 +1,60 @@
+name: Setup PackRat PyPI Index
+description: Configure an isolated 0600 pip.conf (and uv index env var) pointing at a private PackRat PyPI simple index while masking private URLs and tokens in CI logs.
+
+inputs:
+  packrat-url:
+    description: Base HTTP(S) URL of the PackRat server (e.g. https://packrat.example.com).
+    required: false
+    default: ""
+  packrat-api-key:
+    description: PackRat API key (mob_... / pr_...) with read or publish access.
+    required: false
+    default: ""
+  packrat-oci-registry:
+    description: Optional dedicated OCI registry host[:port] when separate from packrat-url.
+    required: false
+    default: ""
+  repository:
+    description: PackRat PyPI repository mount name (/pypi/<repository>/simple/).
+    required: false
+    default: "main"
+  extra-index:
+    description: Configure PackRat as extra-index-url alongside pypi.org ('true') or sole primary index-url ('false').
+    required: false
+    default: "true"
+  required:
+    description: Fail when packrat-url or packrat-api-key is empty.
+    required: false
+    default: "false"
+
+outputs:
+  enabled:
+    description: "'true' when PackRat PyPI index was configured, otherwise 'false'."
+    value: ${{ steps.configure.outputs.enabled }}
+  pip-conf-path:
+    description: Path to the isolated 0600 pip.conf file (suitable for Docker BuildKit secret mounts).
+    value: ${{ steps.configure.outputs.pip_conf_path }}
+  simple-index-url:
+    description: Authenticated PEP 503 simple index URL.
+    value: ${{ steps.configure.outputs.simple_index_url }}
+  packrat-origin:
+    description: Normalized PackRat base origin without trailing slash.
+    value: ${{ steps.configure.outputs.packrat_origin }}
+  oci-registry:
+    description: Resolved PackRat OCI registry host[:port].
+    value: ${{ steps.configure.outputs.oci_registry }}
+
+runs:
+  using: composite
+  steps:
+    - name: Write isolated PackRat pip.conf
+      id: configure
+      shell: bash
+      env:
+        PACKRAT_URL: ${{ inputs.packrat-url }}
+        PACKRAT_API_KEY: ${{ inputs.packrat-api-key }}
+        PACKRAT_OCI_REGISTRY: ${{ inputs.packrat-oci-registry }}
+        PACKRAT_PYPI_REPOSITORY: ${{ inputs.repository }}
+        PACKRAT_PYPI_EXTRA_INDEX: ${{ inputs.extra-index }}
+        PACKRAT_REQUIRED: ${{ inputs.required }}
+      run: node "${GITHUB_ACTION_PATH}/../../../scripts/setup-packrat-pypi.mjs"

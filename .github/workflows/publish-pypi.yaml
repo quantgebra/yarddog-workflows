@@ -1,0 +1,120 @@
+name: Publish PyPI Packages to PackRat
+
+on:
+  workflow_call:
+    inputs:
+      packages:
+        description: Space- or newline-separated workspace Python package directories in topological order (or "." for a single-package repo).
+        required: true
+        type: string
+      version_manifest:
+        description: Optional path to the pyproject.toml carrying the <major>.<minor>.0 series anchor (defaults to <first-package>/pyproject.toml).
+        required: false
+        type: string
+        default: ""
+      build_info_path:
+        description: Optional workspace-relative path where { version, commit, builtAt } JSON should be written before building wheels/sdists.
+        required: false
+        type: string
+        default: ""
+      python_version:
+        description: Python version used to build wheels and sdists.
+        required: false
+        type: string
+        default: "3.13"
+      packrat_pypi_repository:
+        description: Target PackRat PyPI repository mount (/pypi/<name>/simple/).
+        required: false
+        type: string
+        default: "main"
+      check_public_pypi:
+        description: Also check public pypi.org when computing monotonic patch versions (set false for private-only packages).
+        required: false
+        type: boolean
+        default: true
+      packrat_url:
+        description: Base HTTP(S) URL of the PackRat server when stored as a GitHub Actions variable (vars.PACKRAT_URL).
+        required: false
+        type: string
+        default: ""
+    secrets:
+      PACKRAT_URL:
+        description: Optional base HTTP(S) URL of the PackRat server when stored as a secret.
+        required: false
+      PACKRAT_API_KEY:
+        description: PackRat upload/service-account API key (mob_... / pr_...) with publish permission on /pypi/main.
+        required: true
+    outputs:
+      version:
+        description: Exact <major>.<minor>.<patch> version stamped and committed to PackRat.
+        value: ${{ jobs.publish.outputs.version }}
+      commit:
+        description: Source Git commit SHA stamped into provenance.
+        value: ${{ jobs.publish.outputs.commit }}
+      built_at:
+        description: ISO-8601 UTC build timestamp.
+        value: ${{ jobs.publish.outputs.built_at }}
+
+jobs:
+  publish:
+    name: Build & commit Python wheels/sdists to PackRat
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.publish_packrat.outputs.version }}
+      commit: ${{ steps.publish_packrat.outputs.commit }}
+      built_at: ${{ steps.publish_packrat.outputs.built_at }}
+    steps:
+      - name: Load yarddog-workflows scripts
+        uses: actions/checkout@v4
+        with:
+          repository: quantgebra/yarddog-workflows
+          ref: main
+
+      - name: Stage workflow scripts outside workspace
+        run: |
+          rm -rf "${RUNNER_TEMP}/yarddog-workflows"
+          mkdir -p "${RUNNER_TEMP}/yarddog-workflows"
+          cp -R scripts "${RUNNER_TEMP}/yarddog-workflows/scripts"
+
+      - name: Check out caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install Python build and Twine upload tools
+        run: python -m pip install --upgrade pip build twine
+
+      - name: Configure PackRat PyPI index for build dependency resolution
+        env:
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_PYPI_REPOSITORY: ${{ inputs.packrat_pypi_repository }}
+          PACKRAT_REQUIRED: "true"
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/setup-packrat-pypi.mjs"
+
+      - name: Stamp version, build wheels & sdists, and commit transaction to PackRat
+        id: publish_packrat
+        env:
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_PYPI_REPOSITORY: ${{ inputs.packrat_pypi_repository }}
+          CHECK_PUBLIC_PYPI: ${{ inputs.check_public_pypi && 'true' || 'false' }}
+          PACKAGES: ${{ inputs.packages }}
+          VERSION_MANIFEST: ${{ inputs.version_manifest }}
+          BUILD_INFO_PATH: ${{ inputs.build_info_path }}
+          PYTHON_EXECUTABLE: python
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/packrat-publish-pypi.mjs"

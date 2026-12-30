@@ -111,6 +111,35 @@ export function writePackratNpmrc({ directory, fileName = "packrat.npmrc", scope
 }
 
 // =====================================================================================================================
+// builds an authenticated PEP 503 simple index URL (https://__token__:<key>@<host>/pypi/<repository>/simple/)
+export function buildAuthenticatedPypiSimpleUrl({ packratOrigin, repository = "main", token }) {
+    const parsed = new URL(packratOrigin.replace(/\/+$/, ""));
+    parsed.username = "__token__";
+    parsed.password = token;
+    parsed.pathname = `/pypi/${encodeURIComponent(repository)}/simple/`;
+    parsed.search = "";
+    parsed.hash = "";
+
+    return parsed.toString();
+}
+
+// =====================================================================================================================
+// writes an isolated 0600 pip.conf pointing pip at a PackRat PyPI simple index (as extra-index-url or primary index-url)
+export function writePackratPipConf({ directory, fileName = "pip.conf", simpleIndexUrl, extraIndex = true }) {
+    const normalizedSimpleUrl = `${simpleIndexUrl.replace(/\/+$/, "")}/`;
+    const keyName = extraIndex ? "extra-index-url" : "index-url";
+    const lines = [
+        "[global]",
+        `${keyName} = ${normalizedSimpleUrl}`,
+    ];
+    fs.mkdirSync(directory, { recursive: true });
+    const pipConfPath = path.join(directory, fileName);
+    fs.writeFileSync(pipConfPath, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+
+    return pipConfPath;
+}
+
+// =====================================================================================================================
 // appends a key=value output pair to $GITHUB_OUTPUT when running in GitHub Actions
 export function appendGithubOutput(key, value) {
     const outputPath = process.env.GITHUB_OUTPUT ?? "";
