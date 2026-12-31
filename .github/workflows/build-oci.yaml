@@ -1,0 +1,233 @@
+name: Build OCI Image Layout
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version string stamped into BUILD_VERSION and org.opencontainers.image.version (e.g. 0.2.3 or 0.0.0-pr.42).
+        required: true
+        type: string
+      dockerfile:
+        description: Path to Dockerfile relative to repository root.
+        required: false
+        type: string
+        default: "./docker/Dockerfile"
+      context:
+        description: Docker build context path.
+        required: false
+        type: string
+        default: "."
+      platforms:
+        description: Target OCI platforms for docker/build-push-action (e.g. linux/amd64 or linux/amd64,linux/arm64).
+        required: false
+        type: string
+        default: "linux/amd64"
+      build_args:
+        description: Optional extra newline-separated KEY=VALUE build arguments appended after BUILD_VERSION, BUILD_COMMIT, BUILD_TIME.
+        required: false
+        type: string
+        default: ""
+      cache_scope:
+        description: Optional GitHub Actions BuildKit cache scope (defaults to github.repository).
+        required: false
+        type: string
+        default: ""
+      artifact_name:
+        description: Workflow artifact name uploaded for downstream publish-oci-packrat / publish-oci-ghcr jobs.
+        required: false
+        type: string
+        default: "oci-image-layout"
+      upload_artifact:
+        description: Upload the built OCI Image Layout archive (oci-image.tar + oci-metadata.json) as a 1-day workflow artifact.
+        required: false
+        type: boolean
+        default: true
+      scope:
+        description: Scoped npm prefix routed to PackRat via BuildKit secret id=npmrc when PackRat credentials are supplied.
+        required: false
+        type: string
+        default: "@quantgebra"
+      packrat_npm_repository:
+        description: PackRat npm repository name (/npm/<name>) for BuildKit secret id=npmrc.
+        required: false
+        type: string
+        default: "main"
+      packrat_pypi_repository:
+        description: PackRat PyPI repository name (/pypi/<name>) for BuildKit secret id=pipconf.
+        required: false
+        type: string
+        default: "main"
+      packrat_url:
+        description: Optional base HTTP(S) URL of PackRat when stored as a variable (vars.PACKRAT_URL).
+        required: false
+        type: string
+        default: ""
+    secrets:
+      PACKRAT_URL:
+        description: Optional base HTTP(S) URL of PackRat when stored as a secret.
+        required: false
+      PACKRAT_API_KEY:
+        description: Optional PackRat API key (pr_...) for resolving private build-time npm/PyPI dependencies.
+        required: false
+    outputs:
+      version:
+        description: Version stamped into the built OCI image.
+        value: ${{ jobs.build.outputs.version }}
+      digest:
+        description: Immutable sha256:... root manifest/index digest of the built OCI Image Layout.
+        value: ${{ jobs.build.outputs.digest }}
+      artifact_name:
+        description: Name of the uploaded workflow artifact containing oci-image.tar and oci-metadata.json.
+        value: ${{ jobs.build.outputs.artifact_name }}
+      commit:
+        description: Full Git commit SHA built.
+        value: ${{ jobs.build.outputs.commit }}
+      built_at:
+        description: ISO-8601 UTC build timestamp.
+        value: ${{ jobs.build.outputs.built_at }}
+
+jobs:
+  build:
+    name: Build OCI image layout
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ inputs.version }}
+      digest: ${{ steps.inspect.outputs.digest }}
+      artifact_name: ${{ inputs.artifact_name }}
+      commit: ${{ steps.prep.outputs.commit }}
+      built_at: ${{ steps.prep.outputs.built_at }}
+    steps:
+      - name: Load yarddog-workflows scripts
+        uses: actions/checkout@v4
+        with:
+          repository: quantgebra/yarddog-workflows
+          ref: main
+
+      - name: Stage workflow scripts outside workspace
+        run: |
+          rm -rf "${RUNNER_TEMP}/yarddog-workflows"
+          mkdir -p "${RUNNER_TEMP}/yarddog-workflows"
+          cp -R scripts "${RUNNER_TEMP}/yarddog-workflows/scripts"
+
+      - name: Check out caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Prepare optional PackRat BuildKit .npmrc
+        id: packrat_npm
+        env:
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_NPM_SCOPE: ${{ inputs.scope }}
+          PACKRAT_NPM_REPOSITORY: ${{ inputs.packrat_npm_repository }}
+          PACKRAT_REQUIRED: "false"
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/setup-packrat-npm.mjs"
+
+      - name: Prepare optional PackRat BuildKit pip.conf
+        id: packrat_pypi
+        env:
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          PACKRAT_PYPI_REPOSITORY: ${{ inputs.packrat_pypi_repository }}
+          PACKRAT_REQUIRED: "false"
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/setup-packrat-pypi.mjs"
+
+      - name: Finalize BuildKit secret files, build args & output staging folder
+        id: prep
+        env:
+          NPMRC_CANDIDATE: ${{ steps.packrat_npm.outputs.npmrc_path }}
+          PIPCONF_CANDIDATE: ${{ steps.packrat_pypi.outputs.pip_conf_path }}
+          INPUT_VERSION: ${{ inputs.version }}
+          EXTRA_BUILD_ARGS: ${{ inputs.build_args }}
+          INPUT_CACHE_SCOPE: ${{ inputs.cache_scope }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/oci-artifact"
+          npmrc_file="${NPMRC_CANDIDATE}"
+          if [[ -z "${npmrc_file}" ]]; then
+            mkdir -p "${RUNNER_TEMP}/packrat-npm-config"
+            npmrc_file="${RUNNER_TEMP}/packrat-npm-config/empty.npmrc"
+            install -m 0600 /dev/null "${npmrc_file}"
+          fi
+          pipconf_file="${PIPCONF_CANDIDATE}"
+          if [[ -z "${pipconf_file}" ]]; then
+            mkdir -p "${RUNNER_TEMP}/packrat-pypi-config"
+            pipconf_file="${RUNNER_TEMP}/packrat-pypi-config/empty-pip.conf"
+            install -m 0600 /dev/null "${pipconf_file}"
+          fi
+          built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          cache_scope="${INPUT_CACHE_SCOPE:-${GITHUB_REPOSITORY}}"
+          {
+            echo "npmrc_path=${npmrc_file}"
+            echo "pip_conf_path=${pipconf_file}"
+            echo "built_at=${built_at}"
+            echo "commit=${GITHUB_SHA}"
+            echo "cache_scope=${cache_scope}"
+            echo "build_args<<EOF"
+            echo "BUILD_VERSION=${INPUT_VERSION}"
+            echo "BUILD_COMMIT=${GITHUB_SHA}"
+            echo "BUILD_TIME=${built_at}"
+            if [[ -n "${EXTRA_BUILD_ARGS}" ]]; then
+              echo "${EXTRA_BUILD_ARGS}"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU for multi-platform builds
+        if: contains(inputs.platforms, ',')
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker-container
+
+      - name: Build OCI Image Layout archive
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ inputs.platforms }}
+          push: false
+          outputs: type=oci,dest=${{ runner.temp }}/oci-artifact/oci-image.tar
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ inputs.version }}
+          build-args: ${{ steps.prep.outputs.build_args }}
+          secret-files: |
+            npmrc=${{ steps.prep.outputs.npmrc_path }}
+            pipconf=${{ steps.prep.outputs.pip_conf_path }}
+          cache-from: type=gha,scope=${{ steps.prep.outputs.cache_scope }}
+          cache-to: type=gha,mode=max,scope=${{ steps.prep.outputs.cache_scope }}
+
+      - name: Verify OCI Image Layout & record build metadata
+        id: inspect
+        env:
+          OCI_ARCHIVE_PATH: ${{ runner.temp }}/oci-artifact/oci-image.tar
+          OCI_METADATA_PATH: ${{ runner.temp }}/oci-artifact/oci-metadata.json
+          RELEASE_VERSION: ${{ inputs.version }}
+          BUILD_COMMIT: ${{ steps.prep.outputs.commit }}
+          BUILD_TIME: ${{ steps.prep.outputs.built_at }}
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/oci-inspect-build.mjs"
+
+      - name: Upload OCI Image Layout artifact
+        if: inputs.upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: |
+            ${{ runner.temp }}/oci-artifact/oci-image.tar
+            ${{ runner.temp }}/oci-artifact/oci-metadata.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

@@ -1,0 +1,108 @@
+name: Publish Pre-Built OCI Image to PackRat
+
+on:
+  workflow_call:
+    inputs:
+      oci_repository:
+        description: Target OCI repository path in PackRat (e.g. quantgebra/yarddog-server).
+        required: true
+        type: string
+      version:
+        description: Optional expected <major>.<minor>.<patch> version tag (defaults to version in oci-metadata.json, asserting equality if provided).
+        required: false
+        type: string
+        default: ""
+      artifact_name:
+        description: Name of the OCI Image Layout artifact uploaded by build-oci.yaml.
+        required: false
+        type: string
+        default: "oci-image-layout"
+      channel_tag:
+        description: Optional secondary mutable channel tag pushed alongside version (pass "" for version-only).
+        required: false
+        type: string
+        default: "main"
+      packrat_oci_repository_name:
+        description: PackRat OCI repository mount name (default "main").
+        required: false
+        type: string
+        default: "main"
+      packrat_url:
+        description: Base HTTP(S) URL of PackRat when stored as a variable (vars.PACKRAT_URL).
+        required: false
+        type: string
+        default: ""
+      packrat_oci_registry:
+        description: Optional dedicated PackRat OCI registry host[:port] when stored as a variable (vars.PACKRAT_OCI_REGISTRY).
+        required: false
+        type: string
+        default: ""
+    secrets:
+      PACKRAT_URL:
+        description: Optional base HTTP(S) URL of PackRat when stored as a secret.
+        required: false
+      PACKRAT_OCI_REGISTRY:
+        description: Optional dedicated PackRat OCI registry host[:port] (defaults to PACKRAT_URL host).
+        required: false
+      PACKRAT_API_KEY:
+        description: PackRat upload/service-account API key (pr_...) with publish permission on /oci/<name>.
+        required: true
+    outputs:
+      version:
+        description: Published OCI version tag.
+        value: ${{ jobs.publish-packrat.outputs.version }}
+      digest:
+        description: Immutable sha256:... OCI manifest/index digest committed in PackRat.
+        value: ${{ jobs.publish-packrat.outputs.digest }}
+      oci_repository:
+        description: Normalized OCI repository path committed in PackRat.
+        value: ${{ jobs.publish-packrat.outputs.oci_repository }}
+
+jobs:
+  publish-packrat:
+    name: Publish OCI layout to PackRat
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.publish.outputs.version }}
+      digest: ${{ steps.publish.outputs.digest }}
+      oci_repository: ${{ steps.publish.outputs.oci_repository }}
+    steps:
+      - name: Load yarddog-workflows scripts
+        uses: actions/checkout@v4
+        with:
+          repository: quantgebra/yarddog-workflows
+          ref: main
+
+      - name: Stage workflow scripts outside workspace
+        run: |
+          rm -rf "${RUNNER_TEMP}/yarddog-workflows"
+          mkdir -p "${RUNNER_TEMP}/yarddog-workflows"
+          cp -R scripts "${RUNNER_TEMP}/yarddog-workflows/scripts"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download pre-built OCI Image Layout artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ runner.temp }}/oci-artifact
+
+      - name: Stage OCI layout into PackRat transaction & commit atomically
+        id: publish
+        env:
+          PACKRAT_URL: ${{ inputs.packrat_url || secrets.PACKRAT_URL }}
+          PACKRAT_OCI_REGISTRY: ${{ inputs.packrat_oci_registry || secrets.PACKRAT_OCI_REGISTRY }}
+          PACKRAT_API_KEY: ${{ secrets.PACKRAT_API_KEY }}
+          OCI_ARCHIVE_PATH: ${{ runner.temp }}/oci-artifact/oci-image.tar
+          OCI_METADATA_PATH: ${{ runner.temp }}/oci-artifact/oci-metadata.json
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          PACKRAT_OCI_REPOSITORY_NAME: ${{ inputs.packrat_oci_repository_name }}
+          EXPECTED_VERSION: ${{ inputs.version }}
+          CHANNEL_TAG: ${{ inputs.channel_tag }}
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/oci-publish-packrat.mjs"

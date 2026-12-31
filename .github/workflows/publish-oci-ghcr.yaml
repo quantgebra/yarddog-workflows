@@ -1,0 +1,98 @@
+name: Publish Pre-Built OCI Image to GHCR
+
+on:
+  workflow_call:
+    inputs:
+      ghcr_repository:
+        description: Target repository path on ghcr.io without host prefix (e.g. quantgebra/yarddog-server; defaults to github.repository).
+        required: false
+        type: string
+        default: ""
+      version:
+        description: Optional expected <major>.<minor>.<patch> version tag (defaults to version in oci-metadata.json, asserting equality if provided).
+        required: false
+        type: string
+        default: ""
+      artifact_name:
+        description: Name of the OCI Image Layout artifact uploaded by build-oci.yaml.
+        required: false
+        type: string
+        default: "oci-image-layout"
+      extra_tags:
+        description: Optional comma- or space-separated extra tags pushed alongside version (e.g. "latest", "main", or "" for version-only).
+        required: false
+        type: string
+        default: "latest"
+      registry:
+        description: Target OCI registry host (default "ghcr.io").
+        required: false
+        type: string
+        default: "ghcr.io"
+      username:
+        description: Optional registry username override (defaults to github.actor).
+        required: false
+        type: string
+        default: ""
+    secrets:
+      REGISTRY_TOKEN:
+        description: Optional token/PAT override when pushing cross-org; defaults automatically to GITHUB_TOKEN (requires permissions packages write).
+        required: false
+    outputs:
+      version:
+        description: Published OCI version tag.
+        value: ${{ jobs.publish-ghcr.outputs.version }}
+      digest:
+        description: Immutable sha256:... OCI manifest/index digest pushed to GHCR.
+        value: ${{ jobs.publish-ghcr.outputs.digest }}
+      image:
+        description: Canonical registry/repository:version reference pushed to GHCR.
+        value: ${{ jobs.publish-ghcr.outputs.image }}
+
+jobs:
+  publish-ghcr:
+    name: Publish OCI layout to GHCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.publish.outputs.version }}
+      digest: ${{ steps.publish.outputs.digest }}
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - name: Load yarddog-workflows scripts
+        uses: actions/checkout@v4
+        with:
+          repository: quantgebra/yarddog-workflows
+          ref: main
+
+      - name: Stage workflow scripts outside workspace
+        run: |
+          rm -rf "${RUNNER_TEMP}/yarddog-workflows"
+          mkdir -p "${RUNNER_TEMP}/yarddog-workflows"
+          cp -R scripts "${RUNNER_TEMP}/yarddog-workflows/scripts"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download pre-built OCI Image Layout artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ runner.temp }}/oci-artifact
+
+      - name: Push OCI layout verbatim to GHCR
+        id: publish
+        env:
+          OCI_ARCHIVE_PATH: ${{ runner.temp }}/oci-artifact/oci-image.tar
+          OCI_METADATA_PATH: ${{ runner.temp }}/oci-artifact/oci-metadata.json
+          OCI_REGISTRY: ${{ inputs.registry }}
+          GHCR_REPOSITORY: ${{ inputs.ghcr_repository || github.repository }}
+          EXPECTED_VERSION: ${{ inputs.version }}
+          EXTRA_TAGS: ${{ inputs.extra_tags }}
+          REGISTRY_USERNAME: ${{ inputs.username || github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN || github.token }}
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/oci-publish-ghcr.mjs"

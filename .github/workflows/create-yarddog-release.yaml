@@ -1,0 +1,133 @@
+name: Create YardDog Release
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: YardDog project name (e.g. "PaceDog to Docker") or project UUID. When empty and required=false, registration is skipped cleanly.
+        required: false
+        type: string
+        default: ""
+      version:
+        description: Release version label (and default package version for package_alias when packages is omitted).
+        required: false
+        type: string
+        default: ""
+      package_alias:
+        description: Logical package alias inside the YardDog project when packages is omitted (default "app").
+        required: false
+        type: string
+        default: "app"
+      digest:
+        description: Immutable sha256:... content digest bound to package_alias when digests is omitted.
+        required: false
+        type: string
+        default: ""
+      packages:
+        description: Optional multi-package alias=version entries (comma/newline-separated) or JSON object overriding package_alias + version.
+        required: false
+        type: string
+        default: ""
+      digests:
+        description: Optional multi-package alias=sha256:... entries (comma/newline-separated) or JSON object overriding digest.
+        required: false
+        type: string
+        default: ""
+      deploy_to:
+        description: Optional YardDog environment name, pipeline stage name, or environment UUID to immediately deploy the release to.
+        required: false
+        type: string
+        default: ""
+      note:
+        description: Optional release note (defaults to GitHub Actions commit + workflow run reference).
+        required: false
+        type: string
+        default: ""
+      deploy_note:
+        description: Optional deployment note when deploy_to is set.
+        required: false
+        type: string
+        default: ""
+      ignore_existing:
+        description: Treat HTTP 409 existing release version as idempotent success on workflow re-runs (default true).
+        required: false
+        type: boolean
+        default: true
+      required:
+        description: Fail the job when project, YARDDOG_URL, or YARDDOG_API_KEY are unconfigured instead of skipping cleanly.
+        required: false
+        type: boolean
+        default: false
+      yarddog_url:
+        description: Base HTTP(S) URL of the YardDog server when stored as a variable (vars.YARDDOG_URL).
+        required: false
+        type: string
+        default: ""
+    secrets:
+      YARDDOG_URL:
+        description: Optional base HTTP(S) URL of the YardDog server when stored as a secret.
+        required: false
+      YARDDOG_API_KEY:
+        description: YardDog service-account API key (yd_...) with deploy permission on project.
+        required: false
+    outputs:
+      skipped:
+        description: '"true" when skipped due to unconfigured project/credentials, otherwise "false".'
+        value: ${{ jobs.release.outputs.skipped }}
+      release_id:
+        description: UUID of the registered (or existing) YardDog release.
+        value: ${{ jobs.release.outputs.release_id }}
+      release_version:
+        description: Version label of the registered YardDog release.
+        value: ${{ jobs.release.outputs.release_version }}
+      deployment_id:
+        description: UUID of the queued deployment when deploy_to is set.
+        value: ${{ jobs.release.outputs.deployment_id }}
+
+jobs:
+  release:
+    name: Register YardDog release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      skipped: ${{ steps.register.outputs.skipped }}
+      release_id: ${{ steps.register.outputs.release_id }}
+      release_version: ${{ steps.register.outputs.release_version }}
+      deployment_id: ${{ steps.register.outputs.deployment_id }}
+    steps:
+      - name: Load yarddog-workflows scripts
+        uses: actions/checkout@v4
+        with:
+          repository: quantgebra/yarddog-workflows
+          ref: main
+
+      - name: Stage workflow scripts outside workspace
+        run: |
+          rm -rf "${RUNNER_TEMP}/yarddog-workflows"
+          mkdir -p "${RUNNER_TEMP}/yarddog-workflows"
+          cp -R scripts "${RUNNER_TEMP}/yarddog-workflows/scripts"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Register release in YardDog
+        id: register
+        env:
+          YARDDOG_URL: ${{ inputs.yarddog_url || secrets.YARDDOG_URL }}
+          YARDDOG_API_KEY: ${{ secrets.YARDDOG_API_KEY }}
+          YARDDOG_PROJECT: ${{ inputs.project }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          YARDDOG_PACKAGE_ALIAS: ${{ inputs.package_alias }}
+          IMAGE_DIGEST: ${{ inputs.digest }}
+          YARDDOG_PACKAGES: ${{ inputs.packages }}
+          YARDDOG_DIGESTS: ${{ inputs.digests }}
+          YARDDOG_DEPLOY_TO: ${{ inputs.deploy_to }}
+          RELEASE_NOTE: ${{ inputs.note }}
+          DEPLOY_NOTE: ${{ inputs.deploy_note }}
+          IGNORE_EXISTING: ${{ inputs.ignore_existing }}
+          YARDDOG_REQUIRED: ${{ inputs.required }}
+        run: node "${RUNNER_TEMP}/yarddog-workflows/scripts/yarddog-create-release.mjs"

@@ -121,6 +121,28 @@ export function stampPyprojectManifest(tomlText, stampedVersion, siblingVersionB
             }
         }
 
+        if (currentSection === "project.optional-dependencies") {
+            if (!inPep621DependenciesArray && /^[A-Za-z0-9._-]+\s*=\s*\[/.test(trimmed)) {
+                const rewrittenLine = rewritePep621DependencyLiteralsOnLine(line, siblingVersionByNormalizedName);
+                outputLines.push(rewrittenLine);
+
+                if (!trimmed.endsWith("]")) {
+                    inPep621DependenciesArray = true;
+                }
+                continue;
+            }
+
+            if (inPep621DependenciesArray) {
+                const rewrittenLine = rewritePep621DependencyLiteralsOnLine(line, siblingVersionByNormalizedName);
+                outputLines.push(rewrittenLine);
+
+                if (trimmed.endsWith("]")) {
+                    inPep621DependenciesArray = false;
+                }
+                continue;
+            }
+        }
+
         if (currentSection === "tool.poetry.dependencies") {
             const rewrittenPoetryLine = rewritePoetryDependencyLine(line, siblingVersionByNormalizedName);
 
