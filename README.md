@@ -48,6 +48,26 @@ RUN --mount=type=secret,id=pipconf,target=/etc/pip.conf,required=false \
     pip install --no-cache-dir my-internal-package==0.1.14
 ```
 
+## Stamping `BUILD_VERSION` into Server Images & Packages (`build-info.json`)
+
+Because Git manifests (`package.json` / `pyproject.toml`) carry only the `<major>.<minor>.0` series anchor while CI mints monotonic `<major>.<minor>.<patch>` versions at publish time, never hardcode a runtime version string in application source code:
+
+1. **Packages (`publish-packages.yaml` / `publish-pypi.yaml`)**: Pass `build_info_path: "<server-pkg>/build-info.json"`, list `/<server-pkg>/build-info.json` in `.gitignore`, and include `"build-info.json"` in `<server-pkg>/package.json` `"files"` so published tarballs/wheels include `{ "version", "commit", "builtAt" }`.
+2. **Containers (`build-oci.yaml`)**: `build-oci.yaml` automatically passes `--build-arg BUILD_VERSION=...`, `BUILD_COMMIT=...`, and `BUILD_TIME=...` to BuildKit. Capture them in your `Dockerfile` *after* the compile/install layer (so patch bumps do not invalidate compile caches), write `build-info.json` when `BUILD_VERSION` is non-empty, and copy it into the runtime image:
+
+```dockerfile
+# Node / TypeScript builder stage (after `pnpm run build && pnpm prune --prod`)
+ARG BUILD_VERSION=""
+ARG BUILD_COMMIT=""
+ARG BUILD_TIME=""
+RUN node ./tools/write-build-info.mjs ./my-server/build-info.json
+
+# Runtime stage
+COPY --from=builder /app/my-server/package.json /app/my-server/build-info.json* ./my-server/
+```
+
+At runtime, read `build-info.json` when present (falling back to `<manifest-version>-dev` in unstamped local runs) and expose that single version across the Web UI brand subtitle, `/health` (or `/api/health`), and MCP `initialize` `serverInfo.version`.
+
 ## License
 
 Apache-2.0 — see [`LICENSE`](./LICENSE).
